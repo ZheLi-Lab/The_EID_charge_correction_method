@@ -19,8 +19,8 @@ logger = logging.getLogger(__name__)
 @dataclass
 class BoxParameters:
     """存储盒子参数的数据类"""
-    box_size: str  # 盒子三个维度的尺寸，空格分隔的字符串
-    side_x: int    # x方向的边长
+    box_size: str  # 盒子三个维度的尺寸，空格分隔的字符串 (Å)
+    side_x: float  # 盒子等效立方边长 (Å, 保留浮点精度)
     wat_num: int   # 水分子数量
 
 @contextlib.contextmanager
@@ -229,18 +229,39 @@ class ChargeCorrection:
             logger.info("Extracting PQR files from com.pqr")
             with open("com.pqr", 'r') as f:
                 lines = f.readlines()
-                
-            # 提取ATOM行到p.pqr
+
+            solvent_and_ion_resnames = {
+                'WAT', 'HOH', 'TIP3', 'TP3', 'SOL', 'SPC', 'T3P',
+                'NA', 'NA+', 'CL', 'CL-', 'K', 'K+', 'SOD', 'CLA',
+                'MG', 'MG2+', 'CA', 'CA2+', 'ZN', 'ZN2+', 'LI', 'CS', 'RB',
+            }
+
+            def _extract_resname(pqr_line: str) -> str:
+                fixed = pqr_line[17:21].strip()
+                parts = pqr_line.split()
+                if len(parts) >= 4:
+                    if fixed and fixed == parts[3]:
+                        return fixed
+                    return parts[3]
+                return fixed
+
+            # 提取纯蛋白质行到 p.pqr（严格排除溶剂、抗衡离子与配体自身）
             with open("p.pqr", 'w') as f:
                 for line in lines:
-                    if line.startswith('ATOM'):
-                        f.write(line)
-                        
-            # 提取MOL行到l.pqr，并将HETATM改为ATOM
+                    if not line.startswith(('ATOM', 'HETATM')):
+                        continue
+                    resname = _extract_resname(line)
+                    if resname == self.ligand_residue_name or resname.upper() in solvent_and_ion_resnames:
+                        continue
+                    f.write(line.replace('HETATM', 'ATOM  ', 1))
+
+            # 精确按残基名提取配体行到 l.pqr，并将 HETATM 改为 ATOM
             with open("l.pqr", 'w') as f:
                 for line in lines:
-                    if self.ligand_residue_name in line:
-                        modified_line = line.replace('HETATM', 'ATOM  ')
+                    if not line.startswith(('ATOM', 'HETATM')):
+                        continue
+                    if _extract_resname(line) == self.ligand_residue_name:
+                        modified_line = line.replace('HETATM', 'ATOM  ', 1)
                         f.write(modified_line)
             
             # 创建零电荷版本
@@ -338,46 +359,61 @@ class ChargeCorrection:
 
 
     def get_cubic_box_parms(self, pdb_file: str) -> BoxParameters:
-        """计算立方体盒子的参数
+        """读取立方体盒子的精确周期参数（优先 CRYST1 盒长，保留浮点精度）
         
         Args:
             pdb_file: PDB文件路径
             
         Returns:
-            BoxParameters对象，包含盒子尺寸、x边长和水分子数量
+            BoxParameters对象，包含盒子尺寸、浮点等效立方边长和水分子数量
         """
-        box_sizes = []
-        
-        # 读取PDB文件
+        water_resnames = {'WAT', 'HOH', 'TIP3', 'TP3', 'SOL', 'SPC', 'T3P'}
+        box_sizes: List[float] = []
+        wat_atom_count = 0
+
         with open(pdb_file, 'r') as f:
             lines = f.readlines()
-            
-        # 处理每个维度（x, y, z对应第6-8列）
-        for i in range(6, 9):
-            coords = []
+
+        # 1. 优先从 CRYST1 记录读取精确周期盒边长 (a, b, c in Å)
+        for line in lines:
+            if line.startswith('CRYST1'):
+                try:
+                    a = float(line[6:15])
+                    b = float(line[15:24])
+                    c = float(line[24:33])
+                    if a > 0.0 and b > 0.0 and c > 0.0:
+                        box_sizes = [a, b, c]
+                        break
+                except ValueError:
+                    pass
+
+        # 2. 若无 CRYST1，再回退到固定列宽原子坐标包络盒
+        if not box_sizes:
+            xs, ys, zs = [], [], []
             for line in lines:
                 if line.startswith(('ATOM', 'HETATM')):
                     try:
-                        coord = float(line.split()[i-1])
-                        coords.append(coord)
-                    except (IndexError, ValueError):
+                        xs.append(float(line[30:38]))
+                        ys.append(float(line[38:46]))
+                        zs.append(float(line[46:54]))
+                    except ValueError:
                         continue
-            
-            if not coords:
-                raise ValueError(f"No valid coordinates found for dimension {i-5}")
-                
-            max_x = max(coords)
-            min_x = min(coords)
-            side = max_x - min_x
-            box_sizes.append(side)
-            
-        # 计算水分子数量
-        wat_num = sum(1 for line in lines if 'WAT' in line) // 3
-        
-        # 构建返回值
-        box_size = ' '.join(map(str, box_sizes))
-        side_x = int(box_sizes[0])
-        
+            if not xs:
+                raise ValueError(f"No valid coordinates or CRYST1 record found in {pdb_file}")
+            box_sizes = [max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)]
+
+        # 按残基名统计水分子数量（每个 3 点水分子 3 个原子）
+        for line in lines:
+            if line.startswith(('ATOM', 'HETATM')):
+                resname = line[17:20].strip().upper()
+                if resname in water_resnames:
+                    wat_atom_count += 1
+        wat_num = wat_atom_count // 3
+
+        box_size = ' '.join(f"{val:.6f}" for val in box_sizes)
+        # 保留浮点精度，使用等效立方边长 (a*b*c)^(1/3)，避免 int() 截断导致 L^3 误差
+        side_x = float((box_sizes[0] * box_sizes[1] * box_sizes[2]) ** (1.0 / 3.0))
+
         return BoxParameters(box_size=box_size, side_x=side_x, wat_num=wat_num)
 
     @staticmethod
@@ -520,28 +556,45 @@ class ChargeCorrection:
         """
         logger.info(f"Calculating RIP for {calc_type} (dx_file: {dx_file})")
         
-        # 读取DX文件
+        # 读取DX文件（按 OpenDX 关键字解析 delta 与 data follows，兼容任意注释行数）
         with open(dx_file, 'r') as f:
             lines = f.readlines()
-            
-        # 提取网格间距
-        dx = float(lines[6].split()[1])  # x方向间距
-        dy = float(lines[7].split()[2])  # y方向间距
-        dz = float(lines[8].split()[3])  # z方向间距
-        
+
+        deltas = []
+        data_start = None
+        for idx, raw_line in enumerate(lines):
+            s = raw_line.strip()
+            if s.startswith('delta '):
+                parts = s.split()
+                if len(parts) >= 4:
+                    deltas.append([float(parts[1]), float(parts[2]), float(parts[3])])
+            elif 'data follows' in s:
+                data_start = idx + 1
+                break
+
+        if len(deltas) != 3 or data_start is None:
+            raise ValueError(
+                f"Invalid OpenDX header in {dx_file}: found {len(deltas)} delta lines, data_start={data_start}"
+            )
+
         # 计算体积元素 (Å³ -> nm³)
-        dV = (dx * dy * dz) / 1000.0
-        
-        # 提取电势数据
-        data_lines = filter(lambda x: x[0] in '0123456789-.', lines)
-        
-        # 计算总电势和网格点数
+        dV = abs(float(np.linalg.det(np.asarray(deltas, dtype=float)))) / 1000.0
+
+        # 提取电势数据（直到 attribute / object 尾段或文件末尾）
         tot_pot = 0.0
         numpts = 0
-        for line in data_lines:
-            values = [float(x) for x in line.split()]
+        for raw_line in lines[data_start:]:
+            s = raw_line.strip()
+            if not s or s.startswith('#'):
+                continue
+            if s.startswith(('attribute', 'object', 'component')):
+                break
+            values = [float(x) for x in s.split()]
             tot_pot += sum(values)
             numpts += len(values)
+
+        if numpts == 0:
+            raise ValueError(f"No grid potential values parsed from {dx_file}")
             
         # 计算总体积
         V = dV * numpts
@@ -753,7 +806,10 @@ class ChargeCorrection:
         # 计算各校正项
         q_total = protein_charge + self.chg_mol
 
-        ddg_rip = ((IP + IL) * q_total - IP * protein_charge) / L**3
+        # Rocklin (2013) Eq. (20) in the discharging convention (Q_P + Q_L -> Q_P),
+        # matching ddG_NET/ddG_USV/ddG_EMP/ddG_DSC and binding = ligand - complex:
+        #   ddG_RIP(discharging) = -[(I_P + I_L)*(Q_P + Q_L) - I_P*Q_P] / L^3
+        ddg_rip = (IP * protein_charge - (IP + IL) * q_total) / L**3
         delta_q2 = (protein_charge**2) - (q_total**2)
         # Rocklin charge correction split:
         #   ΔG_NET(L) = - ξ_LS/(8π ε0) * ΔQ^2 / L
@@ -784,11 +840,7 @@ class ChargeCorrection:
             'ddG_DSC': ddg_dsc,
         }
          
-        print(-self.phys_const.coulomb_factor/2)
-        print(protein_charge)
-        print(self.chg_mol)
-        print(L**6)
-        print( RL**5)
+
 
         # 计算总校正能
         corrections['ddG_total'] = (
